@@ -1,0 +1,137 @@
+cat << 'EOF' > .github/workflows/devsecops-pipeline.yml
+name: DevSecOps Security Pipeline (Trivy Demo)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "trivy/**"
+      - ".github/workflows/devsecops-pipeline.yml"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  trivy-secret-sca-iac:
+    name: Trivy (Secrets, SCA & IaC)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: 1. Secret Scanning
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: trivy/
+          scanners: secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - name: 2. SCA (Dependency Vulnerabilities)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: trivy/app
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-sca.sarif
+          exit-code: "1"
+
+      - name: 3. IaC Scanning (Terraform, K8s, Dockerfile)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: trivy/
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-iac.sarif
+          exit-code: "1"
+
+      - name: Upload SARIF reports to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .
+
+  sast-semgrep:
+    name: 4. SAST (Semgrep)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Run Semgrep SAST
+        run: semgrep scan --config auto --error trivy/app
+
+  container-scan:
+    name: 5. Container Scanning & SBOM (Trivy)
+    runs-on: ubuntu-latest
+    needs: [trivy-secret-sca-iac, sast-semgrep]
+    # Se usa if: always() para que puedas ver todos los stages en esta demo vulnerable
+    if: always()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t devsecops-demo:${{ github.sha }} trivy/app
+
+      - name: Trivy Container Image Scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: devsecops-demo:${{ github.sha }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+
+      - name: Upload Container SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: devsecops-demo:${{ github.sha }}
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      - name: Upload SBOM Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+
+  dast-zap:
+    name: 6. DAST (OWASP ZAP Baseline)
+    runs-on: ubuntu-latest
+    needs: [container-scan]
+    if: always()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build and run target container
+        run: |
+          docker build -t devsecops-demo:dast trivy/app
+          docker run -d --name target-app -p 8080:8080 devsecops-demo:dast
+          sleep 3
+
+      - name: Run OWASP ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target: "http://localhost:8080"
+          cmd_options: "-a"
+          fail_action: true
+EOF
