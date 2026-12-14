@@ -1,0 +1,14 @@
+severity:
+  - HIGH
+  - CRITICAL
+
+exit-code: 1
+
+vulnerability:
+  ignore-unfixed: true
+
+secret:
+  config: ""
+
+misconfiguration:
+  include-non-failures: false
